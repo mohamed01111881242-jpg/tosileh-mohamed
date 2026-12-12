@@ -5,6 +5,7 @@ import app
 class TestAutopilot(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
+        app.init_db()
         cls.client = TestClient(app.app)
 
     def test_health(self):
