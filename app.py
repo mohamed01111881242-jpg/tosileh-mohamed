@@ -1,14 +1,17 @@
-import os, sqlite3
+import os, sqlite3, hashlib, hmac, base64, json, secrets
 from pathlib import Path
-from datetime import datetime, timezone
+from datetime import datetime, timezone, timedelta
 from contextlib import contextmanager
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Depends
 from fastapi.responses import HTMLResponse
-from pydantic import BaseModel, Field, HttpUrl
+from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
+from pydantic import BaseModel, Field, EmailStr
 
-DB = Path(os.getenv("DATABASE_PATH", "./data/autopilot.db"))
+DB = Path(os.getenv("DATABASE_PATH", "./data/taallam.db"))
 DB.parent.mkdir(parents=True, exist_ok=True)
-app = FastAPI(title="AI Business Autopilot", version="0.1.0")
+SECRET = os.getenv("APP_SECRET", "development-only-change-this-secret")
+app = FastAPI(title="Taallam Learning Platform", version="0.1.0")
+bearer = HTTPBearer(auto_error=False)
 
 @contextmanager
 def db():
@@ -22,142 +25,188 @@ def db():
 
 def init_db():
     with db() as c:
-        c.execute("""CREATE TABLE IF NOT EXISTS leads (
-          id INTEGER PRIMARY KEY AUTOINCREMENT, company TEXT NOT NULL,
-          website TEXT NOT NULL, contact TEXT DEFAULT '', email TEXT DEFAULT '',
-          notes TEXT DEFAULT '', status TEXT NOT NULL DEFAULT 'new',
-          created_at TEXT NOT NULL)""")
+        c.executescript("""
+        CREATE TABLE IF NOT EXISTS users(id INTEGER PRIMARY KEY, name TEXT NOT NULL, email TEXT UNIQUE NOT NULL, password TEXT NOT NULL, role TEXT NOT NULL, created_at TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS courses(id INTEGER PRIMARY KEY, teacher_id INTEGER NOT NULL, title TEXT NOT NULL, description TEXT NOT NULL, category TEXT NOT NULL, price INTEGER NOT NULL DEFAULT 0, published INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL, FOREIGN KEY(teacher_id) REFERENCES users(id));
+        CREATE TABLE IF NOT EXISTS lessons(id INTEGER PRIMARY KEY, course_id INTEGER NOT NULL, title TEXT NOT NULL, content_url TEXT NOT NULL DEFAULT '', position INTEGER NOT NULL DEFAULT 1, FOREIGN KEY(course_id) REFERENCES courses(id));
+        CREATE TABLE IF NOT EXISTS enrollments(id INTEGER PRIMARY KEY, student_id INTEGER NOT NULL, course_id INTEGER NOT NULL, created_at TEXT NOT NULL, UNIQUE(student_id,course_id));
+        CREATE TABLE IF NOT EXISTS progress(id INTEGER PRIMARY KEY, student_id INTEGER NOT NULL, lesson_id INTEGER NOT NULL, completed_at TEXT NOT NULL, UNIQUE(student_id,lesson_id));
+        """)
 
 @app.on_event("startup")
-def startup():
-    init_db()
+def startup(): init_db()
 
-class Lead(BaseModel):
-    company: str = Field(min_length=2, max_length=120)
-    website: HttpUrl
-    contact: str = Field(default="", max_length=120)
-    email: str = Field(default="", max_length=254)
-    notes: str = Field(default="", max_length=2000)
+def now(): return datetime.now(timezone.utc).isoformat()
+def hash_password(password, salt=None):
+    salt = salt or secrets.token_hex(16)
+    digest = hashlib.pbkdf2_hmac("sha256", password.encode(), salt.encode(), 180000).hex()
+    return salt + "$" + digest
 
-class Audit(BaseModel):
-    website: HttpUrl
-    has_ssl: bool = True
-    mobile_ready: bool = False
-    clear_cta: bool = False
-    contact_visible: bool = False
-    performance: int = Field(default=50, ge=0, le=100)
+def verify_password(password, stored):
+    try:
+        salt, digest = stored.split("$",1)
+        return hmac.compare_digest(hash_password(password,salt).split("$",1)[1],digest)
+    except ValueError: return False
+
+def make_token(user):
+    payload = base64.urlsafe_b64encode(json.dumps({"id":user["id"],"exp":int((datetime.now(timezone.utc)+timedelta(days=7)).timestamp())}).encode()).decode().rstrip("=")
+    sig = hmac.new(SECRET.encode(),payload.encode(),hashlib.sha256).hexdigest()
+    return payload+"."+sig
+
+def current_user(creds: HTTPAuthorizationCredentials = Depends(bearer)):
+    if not creds: raise HTTPException(401,"سجل الدخول أولاً")
+    try:
+        payload,sig=creds.credentials.split(".",1)
+        expected=hmac.new(SECRET.encode(),payload.encode(),hashlib.sha256).hexdigest()
+        if not hmac.compare_digest(sig,expected): raise ValueError()
+        data=json.loads(base64.urlsafe_b64decode(payload+"="*(-len(payload)%4)))
+        if data["exp"] < int(datetime.now(timezone.utc).timestamp()): raise ValueError()
+        with db() as c: user=c.execute("SELECT id,name,email,role FROM users WHERE id=?",(data["id"],)).fetchone()
+        if not user: raise ValueError()
+        return dict(user)
+    except Exception: raise HTTPException(401,"جلسة غير صالحة، سجل الدخول مجدداً")
+
+def require_role(role):
+    def check(user=Depends(current_user)):
+        if user["role"] != role: raise HTTPException(403,"ليس لديك صلاحية لهذا الإجراء")
+        return user
+    return check
+
+class Register(BaseModel):
+    name: str = Field(min_length=2,max_length=80)
+    email: str = Field(min_length=5,max_length=254)
+    password: str = Field(min_length=8,max_length=128)
+    role: str = "student"
+class Login(BaseModel):
+    email: str
+    password: str
+class CourseIn(BaseModel):
+    title: str = Field(min_length=3,max_length=140)
+    description: str = Field(min_length=10,max_length=3000)
+    category: str = Field(min_length=2,max_length=60)
+    price: int = Field(default=0,ge=0,le=100000)
+class LessonIn(BaseModel):
+    title: str = Field(min_length=2,max_length=140)
+    content_url: str = Field(default="",max_length=500)
+    position: int = Field(default=1,ge=1)
 
 @app.get("/api/health")
-def health():
-    return {"status":"ok","service":"ai-business-autopilot","version":"0.1.0"}
+def health(): return {"status":"ok","service":"taallam","version":"0.1.0"}
 
-@app.get("/", response_class=HTMLResponse)
-def home():
-    return PAGE
-
-@app.get("/api/stats")
-def stats():
+@app.post("/api/register",status_code=201)
+def register(x:Register):
+    if x.role not in {"student","teacher"}: raise HTTPException(400,"الدور يجب أن يكون student أو teacher")
+    if "@" not in x.email: raise HTTPException(422,"البريد الإلكتروني غير صحيح")
     with db() as c:
-        total = c.execute("SELECT COUNT(*) FROM leads").fetchone()[0]
-        rows = c.execute("SELECT status, COUNT(*) AS n FROM leads GROUP BY status").fetchall()
-        counts = {r["status"]: r["n"] for r in rows}
-        return {"total": total, "new": counts.get("new", 0),
-                "qualified": counts.get("qualified", 0),
-                "contacted": counts.get("contacted", 0),
-                "won": counts.get("won", 0), "lost": counts.get("lost", 0)}
+        try:
+            cur=c.execute("INSERT INTO users(name,email,password,role,created_at) VALUES(?,?,?,?,?)",(x.name.strip(),x.email.lower().strip(),hash_password(x.password),x.role,now()))
+        except sqlite3.IntegrityError: raise HTTPException(409,"البريد الإلكتروني مسجل بالفعل")
+        user={"id":cur.lastrowid,"name":x.name,"email":x.email.lower(),"role":x.role}
+        return {"token":make_token(user),"user":user}
 
-@app.get("/api/leads")
-def leads():
+@app.post("/api/login")
+def login(x:Login):
+    with db() as c: user=c.execute("SELECT * FROM users WHERE email=?",(x.email.lower().strip(),)).fetchone()
+    if not user or not verify_password(x.password,user["password"]): raise HTTPException(401,"البريد أو كلمة المرور غير صحيحة")
+    u={"id":user["id"],"name":user["name"],"email":user["email"],"role":user["role"]}
+    return {"token":make_token(u),"user":u}
+
+@app.get("/api/me")
+def me(user=Depends(current_user)): return user
+
+@app.get("/api/courses")
+def courses(category:str|None=None):
     with db() as c:
-        return [dict(r) for r in c.execute("SELECT * FROM leads ORDER BY id DESC LIMIT 500")]
+        sql="SELECT courses.*,users.name AS teacher_name,(SELECT COUNT(*) FROM lessons WHERE lessons.course_id=courses.id) AS lessons_count FROM courses JOIN users ON users.id=courses.teacher_id WHERE published=1"
+        args=[]
+        if category: sql+=" AND category=?"; args.append(category)
+        return [dict(r) for r in c.execute(sql+" ORDER BY courses.id DESC",args)]
 
-@app.post("/api/leads", status_code=201)
-def add_lead(x: Lead):
+@app.post("/api/courses",status_code=201)
+def create_course(x:CourseIn,user=Depends(require_role("teacher"))):
     with db() as c:
-        cur = c.execute("INSERT INTO leads(company,website,contact,email,notes,status,created_at) VALUES(?,?,?,?,?,'new',?)",
-          (x.company,str(x.website),x.contact,x.email,x.notes,datetime.now(timezone.utc).isoformat()))
-        return dict(c.execute("SELECT * FROM leads WHERE id=?",(cur.lastrowid,)).fetchone())
+        cur=c.execute("INSERT INTO courses(teacher_id,title,description,category,price,published,created_at) VALUES(?,?,?,?,?,0,?)",(user["id"],x.title,x.description,x.category,x.price,now()))
+        return dict(c.execute("SELECT * FROM courses WHERE id=?",(cur.lastrowid,)).fetchone())
 
-@app.patch("/api/leads/{lead_id}")
-def change_status(lead_id: int, status: str):
-    if status not in {"new","qualified","contacted","won","lost"}:
-        raise HTTPException(400, "Invalid status")
+@app.post("/api/courses/{course_id}/publish")
+def publish(course_id:int,user=Depends(require_role("teacher"))):
     with db() as c:
-        cur = c.execute("UPDATE leads SET status=? WHERE id=?",(status,lead_id))
-        if not cur.rowcount:
-            raise HTTPException(404, "Lead not found")
-        return dict(c.execute("SELECT * FROM leads WHERE id=?",(lead_id,)).fetchone())
+        cur=c.execute("UPDATE courses SET published=1 WHERE id=? AND teacher_id=?",(course_id,user["id"]))
+        if not cur.rowcount: raise HTTPException(404,"الكورس غير موجود أو لا تملكه")
+        return {"published":True,"course_id":course_id}
 
-@app.post("/api/audit")
-def audit(x: Audit):
-    checks = [
-      (not x.has_ssl,20,"تفعيل HTTPS لحماية الزوار وزيادة الثقة."),
-      (not x.mobile_ready,25,"تحسين تجربة الهاتف والشاشات الصغيرة."),
-      (not x.clear_cta,20,"إضافة زر واضح لاتخاذ الإجراء."),
-      (not x.contact_visible,15,"إظهار بيانات التواصل بوضوح."),
-      (x.performance < 70,20,"تحسين سرعة تحميل الصفحة والصور.")
-    ]
-    tips = [tip for failed,points,tip in checks if failed]
-    score = min(100,sum(points for failed,points,tip in checks if failed))
-    return {"website":str(x.website),"opportunity_score":score,
-      "level":"مرتفعة" if score>=60 else "متوسطة" if score>=30 else "منخفضة",
-      "recommendations":tips or ["المؤشرات المدخلة جيدة؛ راجع التحليلات وتجربة المستخدم."],
-      "disclaimer":"تقييم أولي مبني على البيانات المدخلة، وليس فحصاً آلياً للموقع."}
+@app.post("/api/courses/{course_id}/lessons",status_code=201)
+def add_lesson(course_id:int,x:LessonIn,user=Depends(require_role("teacher"))):
+    with db() as c:
+        course=c.execute("SELECT id FROM courses WHERE id=? AND teacher_id=?",(course_id,user["id"])).fetchone()
+        if not course: raise HTTPException(404,"الكورس غير موجود أو لا تملكه")
+        cur=c.execute("INSERT INTO lessons(course_id,title,content_url,position) VALUES(?,?,?,?)",(course_id,x.title,x.content_url,x.position))
+        return dict(c.execute("SELECT * FROM lessons WHERE id=?",(cur.lastrowid,)).fetchone())
 
-PAGE = """<!doctype html><html lang="ar" dir="rtl"><head><meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1"><meta name="theme-color" content="#0b1220">
-<title>AI Business Autopilot</title>
+@app.get("/api/courses/{course_id}")
+def course_detail(course_id:int):
+    with db() as c:
+        course=c.execute("SELECT courses.*,users.name AS teacher_name FROM courses JOIN users ON users.id=courses.teacher_id WHERE courses.id=? AND published=1",(course_id,)).fetchone()
+        if not course: raise HTTPException(404,"الكورس غير موجود")
+        result=dict(course)
+        result["lessons"]=[dict(r) for r in c.execute("SELECT id,title,position FROM lessons WHERE course_id=? ORDER BY position,id",(course_id,))]
+        return result
+
+@app.post("/api/courses/{course_id}/enroll",status_code=201)
+def enroll(course_id:int,user=Depends(require_role("student"))):
+    with db() as c:
+        if not c.execute("SELECT id FROM courses WHERE id=? AND published=1",(course_id,)).fetchone(): raise HTTPException(404,"الكورس غير متاح")
+        try: c.execute("INSERT INTO enrollments(student_id,course_id,created_at) VALUES(?,?,?)",(user["id"],course_id,now()))
+        except sqlite3.IntegrityError: raise HTTPException(409,"أنت مسجل بالفعل في هذا الكورس")
+        return {"enrolled":True,"course_id":course_id}
+
+@app.get("/api/my-learning")
+def my_learning(user=Depends(require_role("student"))):
+    with db() as c:
+        rows=c.execute("""SELECT courses.id,courses.title,courses.category,courses.price,users.name AS teacher_name,
+        (SELECT COUNT(*) FROM lessons WHERE course_id=courses.id) AS total_lessons,
+        (SELECT COUNT(*) FROM progress JOIN lessons ON lessons.id=progress.lesson_id WHERE lessons.course_id=courses.id AND progress.student_id=?) AS completed_lessons
+        FROM enrollments JOIN courses ON courses.id=enrollments.course_id JOIN users ON users.id=courses.teacher_id WHERE enrollments.student_id=? ORDER BY enrollments.id DESC""",(user["id"],user["id"])).fetchall()
+        return [dict(r) for r in rows]
+
+@app.post("/api/lessons/{lesson_id}/complete")
+def complete_lesson(lesson_id:int,user=Depends(require_role("student"))):
+    with db() as c:
+        lesson=c.execute("SELECT lessons.id,lessons.course_id FROM lessons JOIN enrollments ON enrollments.course_id=lessons.course_id WHERE lessons.id=? AND enrollments.student_id=?",(lesson_id,user["id"])).fetchone()
+        if not lesson: raise HTTPException(404,"الدرس غير موجود في كورساتك")
+        c.execute("INSERT OR IGNORE INTO progress(student_id,lesson_id,completed_at) VALUES(?,?,?)",(user["id"],lesson_id,now()))
+        return {"completed":True,"lesson_id":lesson_id}
+
+@app.get("/",response_class=HTMLResponse)
+def home(): return PAGE
+
+PAGE = """<!doctype html><html lang="ar" dir="rtl"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>تعلَّم | منصة الكورسات</title>
 <style>
-:root{color-scheme:dark}*{box-sizing:border-box}body{margin:0;padding:20px;background:#0b1220;color:#e8edf5;font:15px Tahoma,Arial}
-main{max-width:1100px;margin:auto}.top{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap}
-h1{margin:8px 0;font-size:27px}.muted,small{color:#9eacc0}.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(210px,1fr));gap:13px;margin:18px 0}
-.card,.stat{background:#141f31;border:1px solid #30415a;border-radius:15px;padding:17px}.stat strong{display:block;font-size:27px;margin-top:8px}
-.forms{display:grid;grid-template-columns:repeat(auto-fit,minmax(290px,1fr));gap:14px}.forms .card{margin:0}
-label{display:block;margin:10px 0 5px}input,textarea,select{width:100%;padding:11px;border-radius:8px;border:1px solid #40516b;background:#0d1727;color:white}
-input[type=checkbox]{width:auto;accent-color:#4f8cff}button{cursor:pointer;margin-top:12px;padding:10px 15px;border:0;border-radius:8px;background:#4f8cff;color:white;font-weight:bold}
-button.secondary{background:#263750}button:disabled{opacity:.6;cursor:wait}
-.table-wrap{overflow-x:auto}table{width:100%;border-collapse:collapse;min-width:580px}td,th{text-align:right;padding:10px;border-bottom:1px solid #30415a}
-td select{min-width:120px;padding:7px}.status{font-size:12px;color:#9eacc0}#result{white-space:pre-wrap;line-height:1.9}
-.notice{margin-top:14px;padding:12px;border-radius:10px;background:#0d1727;color:#aebbd0;font-size:13px}
-@media(max-width:520px){body{padding:13px}.card{padding:14px}h1{font-size:22px}}
-</style></head><body><main>
-<header class="top"><div><h1>AI Business Autopilot</h1><p class="muted">لوحة عربية لإدارة العملاء وفرص تحسين المواقع</p></div><button class="secondary" onclick="refreshAll()">↻ تحديث البيانات</button></header>
-<section class="grid">
-<div class="stat"><span class="muted">إجمالي العملاء</span><strong id="total">0</strong></div>
-<div class="stat"><span class="muted">عملاء جدد</span><strong id="new">0</strong></div>
-<div class="stat"><span class="muted">تم التواصل</span><strong id="contacted">0</strong></div>
-<div class="stat"><span class="muted">صفقات ناجحة</span><strong id="won">0</strong></div>
-</section>
-<div class="forms">
-<section class="card"><h2>إضافة عميل محتمل</h2><form id="lead">
-<label>اسم الشركة</label><input name="company" required minlength="2" maxlength="120" placeholder="مثال: شركة النور">
-<label>الموقع الإلكتروني</label><input name="website" type="url" required placeholder="https://example.com">
-<label>جهة التواصل</label><input name="contact" maxlength="120">
-<label>البريد الإلكتروني</label><input name="email" type="email" maxlength="254">
-<label>ملاحظات</label><textarea name="notes" maxlength="2000" rows="3"></textarea>
-<button id="saveLead">حفظ العميل</button></form></section>
-<section class="card"><h2>تقييم فرصة تحسين موقع</h2><form id="audit">
-<label>رابط الموقع</label><input name="website" type="url" required placeholder="https://example.com">
-<label>درجة الأداء (0–100)</label><input name="performance" type="number" min="0" max="100" value="50">
-<label><input name="has_ssl" type="checkbox" checked> الموقع يستخدم HTTPS</label>
-<label><input name="mobile_ready" type="checkbox"> متوافق مع الهاتف</label>
-<label><input name="clear_cta" type="checkbox"> يحتوي على زر إجراء واضح</label>
-<label><input name="contact_visible" type="checkbox"> بيانات التواصل ظاهرة</label>
-<button>حلّل الفرصة</button></form><div id="result" class="notice" hidden></div></section>
-</div>
-<section class="card"><h2>قائمة العملاء</h2><div class="table-wrap"><table><thead><tr><th>الشركة</th><th>الموقع</th><th>الحالة (يمكن تعديلها)</th><th>تاريخ الإضافة</th></tr></thead><tbody id="rows"><tr><td colspan="4">جارٍ التحميل...</td></tr></tbody></table></div>
-<div class="notice">تنبيه: التقييم الحالي يعتمد على البيانات التي تدخلها يدويًا. لا يرسل النظام رسائل تلقائية ولا ينفذ مدفوعات.</div></section>
-</main>
+:root{color-scheme:dark}*{box-sizing:border-box}body{margin:0;background:#0b1220;color:#edf2fa;font:15px Tahoma,Arial}header{padding:22px max(18px,calc((100% - 1100px)/2));background:#111d30;border-bottom:1px solid #2a3a53;display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap}main{max-width:1100px;margin:28px auto;padding:0 18px}h1{margin:0;font-size:25px}.muted{color:#a9b8cc}.hero{padding:30px;border:1px solid #30435f;border-radius:18px;background:linear-gradient(130deg,#162d4b,#132034);margin-bottom:22px}.hero h2{font-size:28px;margin:0 0 10px}.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(250px,1fr));gap:14px}.card{background:#142137;border:1px solid #30435f;border-radius:14px;padding:17px}.tag{color:#9dc3ff;font-size:12px}button{background:#397df5;color:white;border:0;border-radius:9px;padding:10px 14px;cursor:pointer;font-weight:bold;margin:4px 0}input,textarea,select{width:100%;background:#0b1729;border:1px solid #405575;border-radius:8px;padding:11px;color:white;margin:5px 0 12px}label{display:block;color:#bdc9d9}section{margin:24px 0}.hidden{display:none}.row{display:flex;gap:8px;flex-wrap:wrap;align-items:center}.course h3{margin:8px 0}.notice{padding:12px;background:#0c1829;border-radius:9px;margin:12px 0}a{color:#9dc3ff}@media(max-width:600px){.hero h2{font-size:22px}header{padding:18px}}
+</style></head><body><header><div><h1>تعلَّم <span class="tag">TAALLAM</span></h1><div class="muted">مساحة واحدة للتعلم والتدريس</div></div><div class="row"><button onclick="show('catalog')">الكورسات</button><button onclick="show('account')">حسابي</button></div></header>
+<main><div class="hero"><h2>اتعلم مهارة جديدة. وشارك علمك مع العالم.</h2><p class="muted">كورسات منظمة، دروس واضحة، وتقدم تقدر تتابعه خطوة بخطوة.</p><button onclick="show('catalog')">اكتشف الكورسات</button></div>
+<div id="message" class="notice hidden"></div>
+<section id="catalog"><div class="row"><h2>الكورسات المتاحة</h2><button onclick="loadCourses()">تحديث</button></div><div id="courses" class="grid">جاري تحميل الكورسات...</div></section>
+<section id="account" class="hidden"><div class="grid"><div class="card"><h2>إنشاء حساب</h2><label>الاسم</label><input id="regName" placeholder="اسمك"><label>البريد الإلكتروني</label><input id="regEmail" type="email" placeholder="name@example.com"><label>كلمة المرور (8 أحرف على الأقل)</label><input id="regPass" type="password"><label>نوع الحساب</label><select id="regRole"><option value="student">طالب</option><option value="teacher">مدرس</option></select><button onclick="register()">إنشاء الحساب</button></div>
+<div class="card"><h2>تسجيل الدخول</h2><label>البريد الإلكتروني</label><input id="loginEmail" type="email"><label>كلمة المرور</label><input id="loginPass" type="password"><button onclick="login()">دخول</button><button onclick="logout()">تسجيل خروج</button><div id="profile" class="muted"></div></div></div>
+<div id="teacherPanel" class="card hidden"><h2>لوحة المدرس</h2><label>عنوان الكورس</label><input id="courseTitle"><label>الوصف</label><textarea id="courseDesc"></textarea><label>التصنيف</label><input id="courseCat" placeholder="برمجة، لغات، رياضيات..."><label>السعر بالجنيه (0 = مجاني حاليًا)</label><input id="coursePrice" type="number" min="0" value="0"><button onclick="createCourse()">إنشاء كورس</button><div id="teacherCourses"></div></div>
+<div id="studentPanel" class="card hidden"><h2>تعلمي</h2><div id="learning"></div></div></section></main>
 <script>
-const $=s=>document.querySelector(s);
-const statuses={new:'جديد',qualified:'مؤهل',contacted:'تم التواصل',won:'تمت الصفقة',lost:'مغلق'};
-function esc(s){return String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]))}
-async function api(url,options){const r=await fetch(url,options);if(!r.ok){let d={};try{d=await r.json()}catch{}throw new Error(d.detail||'حدث خطأ أثناء الاتصال بالخادم')}return r.json()}
-async function loadStats(){const s=await api('/api/stats');['total','new','contacted','won'].forEach(k=>$('#'+k).textContent=s[k]??0)}
-async function loadLeads(){const a=await api('/api/leads');$('#rows').innerHTML=a.map(x=>'<tr><td>'+esc(x.company)+'</td><td><a href="'+esc(x.website)+'" target="_blank" rel="noopener noreferrer">'+esc(x.website)+'</a></td><td><select aria-label="حالة العميل" onchange="changeStatus('+x.id+',this.value)">'+Object.entries(statuses).map(([k,v])=>'<option value="'+k+'" '+(x.status===k?'selected':'')+'>'+v+'</option>').join('')+'</select></td><td>'+new Date(x.created_at).toLocaleDateString('ar-EG')+'</td></tr>').join('')||'<tr><td colspan="4">لا يوجد عملاء بعد. أضف أول عميل من النموذج بالأعلى.</td></tr>'}
-async function refreshAll(){try{await Promise.all([loadStats(),loadLeads()])}catch(e){alert(e.message)}}
-async function changeStatus(id,status){try{await api('/api/leads/'+id+'?status='+encodeURIComponent(status),{method:'PATCH'});await loadStats()}catch(e){alert(e.message);await loadLeads()}}
-$('#lead').onsubmit=async e=>{e.preventDefault();const b=$('#saveLead');b.disabled=true;try{const data=Object.fromEntries(new FormData(e.target));await api('/api/leads',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(data)});e.target.reset();await refreshAll();alert('تم حفظ العميل بنجاح')}catch(err){alert(err.message)}finally{b.disabled=false}}
-$('#audit').onsubmit=async e=>{e.preventDefault();const f=new FormData(e.target),b={website:f.get('website'),performance:Number(f.get('performance'))};['has_ssl','mobile_ready','clear_cta','contact_visible'].forEach(k=>b[k]=f.has(k));try{const d=await api('/api/audit',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(b)});$('#result').hidden=false;$('#result').textContent='فرصة التحسين: '+d.opportunity_score+'/100 — '+d.level+'\n\n'+d.recommendations.map((v,i)=>(i+1)+'. '+v).join('\n')+'\n\n'+d.disclaimer}catch(err){alert(err.message)}}
-refreshAll();
+let token=localStorage.getItem('taallam_token')||'', me=null;
+const headers=()=>({'Content-Type':'application/json',...(token?{Authorization:'Bearer '+token}:{})});
+function msg(t){let e=document.getElementById('message');e.textContent=t;e.classList.remove('hidden');}
+function show(id){['catalog','account'].forEach(x=>document.getElementById(x).classList.toggle('hidden',x!==id));}
+async function api(url,opts={}){let r=await fetch(url,{...opts,headers:{...headers(),...(opts.headers||{})}});let d=await r.json();if(!r.ok)throw Error(d.detail||'حدث خطأ');return d;}
+async function loadCourses(){try{let a=await api('/api/courses');document.getElementById('courses').innerHTML=a.length?a.map(c=>'<article class="card course"><span class="tag">'+esc(c.category)+'</span><h3>'+esc(c.title)+'</h3><p class="muted">'+esc(c.description)+'</p><p>المدرس: '+esc(c.teacher_name)+' · '+c.lessons_count+' درس</p><b>'+(c.price===0?'مجاني':'جنيه '+c.price)+'</b><br><button onclick="enroll('+c.id+')">التحق بالكورس</button></article>').join(''):'لا توجد كورسات منشورة حتى الآن. كن أول مدرس ينشر كورسه!';}catch(e){msg(e.message)}}
+function esc(s){return String(s||'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));}
+async function register(){try{let d=await api('/api/register',{method:'POST',body:JSON.stringify({name:regName.value,email:regEmail.value,password:regPass.value,role:regRole.value})});token=d.token;localStorage.setItem('taallam_token',token);me=d.user;await refreshMe();msg('تم إنشاء الحساب بنجاح');}catch(e){msg(e.message)}}
+async function login(){try{let d=await api('/api/login',{method:'POST',body:JSON.stringify({email:loginEmail.value,password:loginPass.value})});token=d.token;localStorage.setItem('taallam_token',token);me=d.user;await refreshMe();msg('أهلاً '+me.name);}catch(e){msg(e.message)}}
+function logout(){token='';me=null;localStorage.removeItem('taallam_token');refreshMe();msg('تم تسجيل الخروج');}
+async function refreshMe(){try{me=await api('/api/me');profile.textContent='مسجل الدخول: '+me.name+' ('+(me.role==='teacher'?'مدرس':'طالب')+')';teacherPanel.classList.toggle('hidden',me.role!=='teacher');studentPanel.classList.toggle('hidden',me.role!=='student');if(me.role==='student')loadLearning();}catch(e){me=null;profile.textContent='';teacherPanel.classList.add('hidden');studentPanel.classList.add('hidden');}}
+async function createCourse(){try{let c=await api('/api/courses',{method:'POST',body:JSON.stringify({title:courseTitle.value,description:courseDesc.value,category:courseCat.value,price:Number(coursePrice.value)})});msg('تم إنشاء الكورس كمسودة. أضف دروسه ثم انشره.');document.getElementById('teacherCourses').innerHTML='<p>كورس رقم '+c.id+'</p><label>عنوان الدرس الأول</label><input id="lessonTitle"><label>رابط الفيديو أو المحتوى (اختياري)</label><input id="lessonUrl" placeholder="رابط تملكه أو لديك إذن باستخدامه"><button onclick="addLesson('+c.id+')">إضافة الدرس</button><button onclick="publishCourse('+c.id+')">نشر الكورس</button>';}catch(e){msg(e.message)}}
+async function addLesson(id){try{await api('/api/courses/'+id+'/lessons',{method:'POST',body:JSON.stringify({title:lessonTitle.value,content_url:lessonUrl.value,position:1})});msg('تمت إضافة الدرس');}catch(e){msg(e.message)}}
+async function publishCourse(id){try{await api('/api/courses/'+id+'/publish',{method:'POST'});msg('تم نشر الكورس');loadCourses();}catch(e){msg(e.message)}}
+async function enroll(id){try{await api('/api/courses/'+id+'/enroll',{method:'POST'});msg('تم تسجيلك في الكورس');loadLearning();}catch(e){msg(e.message+' — سجل الدخول كطالب أولاً')}}
+async function loadLearning(){try{let a=await api('/api/my-learning');learning.innerHTML=a.length?a.map(c=>'<div class="notice"><b>'+esc(c.title)+'</b><p>'+c.completed_lessons+' من '+c.total_lessons+' درس مكتمل</p></div>').join(''):'لم تلتحق بأي كورس بعد.';}catch(e){msg(e.message)}}
+loadCourses();refreshMe();
 </script></body></html>"""
